@@ -25,22 +25,26 @@ from homeassistant.helpers import device_registry as dr
 import voluptuous as vol
 
 from .const import (
+    CHECKSUM_MASK,
     CONF_SIT_HEIGHT,
     CONF_STAND_HEIGHT,
     DEFAULT_SIT_HEIGHT,
     DEFAULT_STAND_HEIGHT,
     DOMAIN,
-    DOWN_COMMAND,
     MANUFACTURER,
     MAX_MOVEMENT_STEPS,
-    MAX_STALL_STEPS,
+    MAX_NO_PROGRESS_STEPS,
+    MAX_STALL_REPORTS,
     MODEL,
     MOVEMENT_INTERVAL,
     RX_CHAR_UUID,
+    SERVICE_HEIGHT_MAX,
+    SERVICE_HEIGHT_MIN,
     STOP_COMMAND,
-    TOLERANCE_CM,
+    STOP_FRAME_COUNT,
+    STOP_SETTLE_TIMEOUT,
+    TARGET_COMMAND,
     TX_CHAR_UUID,
-    UP_COMMAND,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -70,19 +74,23 @@ def decode_desk_status(data: bytes) -> dict[str, Any] | None:
 
     Format: [0x99, direction, height_hi, height_lo, checksum]
     """
-    if len(data) < 5:
+    if len(data) < 5 or data[0] != 0x99 or data[2] != 0x01 or not data[3]:
         return None
 
-    direction_byte = data[1]
+    collision = bool(data[1] & 0x10)
+    direction_byte = data[1] & ~0x10
+    if direction_byte not in (0x40, 0x41, 0x42):
+        return None
     raw_height = (data[2] << 8) | data[3]
     height_cm = round(raw_height - 256, 1)
 
-    expected_cs = (0x99 + data[1] + data[2] + data[3]) & 0xFF
+    expected_cs = sum(data[:4]) & CHECKSUM_MASK
     if data[4] != expected_cs:
         _LOGGER.debug(
             "Checksum mismatch: expected 0x%02X, got 0x%02X (data: %s)",
             expected_cs, data[4], data.hex(),
         )
+        return None
 
     if direction_byte == 0x42:
         direction = "up"
@@ -99,6 +107,7 @@ def decode_desk_status(data: bytes) -> dict[str, Any] | None:
         "height_raw": raw_height,
         "is_moving": is_moving,
         "direction": direction,
+        "collision": collision,
     }
 
 
@@ -115,6 +124,7 @@ class StandUpDeskConnection:
         self.stand_height: int = DEFAULT_STAND_HEIGHT
         self._callbacks: list = []
         self._stop_requested = False
+        self._collision_detected = False
         self._move_lock = asyncio.Lock()
         self._notification_count: int = 0
         self._idle_notification_count: int = 0
@@ -123,9 +133,9 @@ class StandUpDeskConnection:
         self._panel_handoff_cooldown_until: float = 0.0
         self._skip_status_request_once: bool = False
         self._panel_handoff_disconnect_task: asyncio.Task | None = None
-        # Set by _notification_handler on every idle packet so the
-        # movement loop can wake from its sleep immediately instead
-        # of waiting up to MOVEMENT_INTERVAL before releasing BLE.
+        self._target: tuple[int, int] | None = None
+        self._target_seen = asyncio.Event()
+        # Set on every idle packet to wake a move waiting for the desk to settle.
         self._panel_idle_event: asyncio.Event = asyncio.Event()
 
     def _state_snapshot(self) -> str:
@@ -410,13 +420,20 @@ class StandUpDeskConnection:
             self._notification_count += 1
             if not status["is_moving"]:
                 self._idle_notification_count += 1
-                # Wake the movement loop early so it can release BLE
-                # control within one notification round-trip (~5–30 ms)
-                # rather than waiting up to MOVEMENT_INTERVAL (200 ms).
                 self._panel_idle_event.set()
             else:
                 self._moving_notification_count += 1
             self.current_status = status
+            if status["collision"] and self._move_lock.locked():
+                self._collision_detected = True
+            if self._target is not None:
+                target_cm, sign = self._target
+                direction = "up" if sign > 0 else "down"
+                if (
+                    status["direction"] in ("idle", direction)
+                    and sign * (status["height_cm"] - target_cm) >= 0
+                ):
+                    self._target_seen.set()
             for callback in self._callbacks:
                 self.hass.async_create_task(callback(status))
 
@@ -444,124 +461,145 @@ class StandUpDeskConnection:
             response=False,
         )
 
-    async def move_to_height(self, target_cm: float, direction: str) -> None:
-        """Move desk to target height. Direction must be 'up' or 'down'."""
+    async def move_to_height(
+        self, target_cm: float, direction: str | None = None,
+    ) -> None:
+        """Send a native target height, optionally requiring a direction."""
+        if direction not in (None, "up", "down"):
+            _LOGGER.error("Cannot move: invalid direction %s", direction)
+            return
+        if not SERVICE_HEIGHT_MIN <= target_cm <= SERVICE_HEIGHT_MAX:
+            _LOGGER.error("Cannot move: invalid target height %s", target_cm)
+            return
         async with self._move_lock:
-            if direction not in {"up", "down"}:
-                _LOGGER.error("Cannot move: invalid direction %s", direction)
-                return
-
-            if not await self.ensure_connected() or not self.client:
-                _LOGGER.error("Cannot move: not connected")
-                return
-
-            current_cm = self.current_status.get("height_cm", 0)
-            if direction == "up" and current_cm >= target_cm - TOLERANCE_CM:
-                _LOGGER.info(
-                    "Desk already at or above target: %.0f cm",
-                    current_cm,
-                )
-                return
-            if direction == "down" and current_cm <= target_cm + TOLERANCE_CM:
-                _LOGGER.info(
-                    "Desk already at or below target: %.0f cm",
-                    current_cm,
-                )
-                return
-
-            cmd = UP_COMMAND if direction == "up" else DOWN_COMMAND
-
-            # Init ping
-            await self.client.write_gatt_char(
-                RX_CHAR_UUID,
-                STOP_COMMAND,
-                response=False,
-            )
-            await asyncio.sleep(0.3)
-
             self._stop_requested = False
-            start_cm = self.current_status.get("height_cm", 0)
-            last_cm = start_cm
-            stalled_steps = 0
-            _LOGGER.info(
-                "Moving %s: %.0f cm -> %.0f cm",
-                direction,
-                start_cm,
-                target_cm,
-            )
+            self._collision_detected = False
+            await self._move_to_height(int(target_cm + 0.5), direction)
 
-            target_reached = False
+    async def _move_to_height(self, target_cm: int, required_direction: str | None) -> None:
+        if not await self.ensure_connected() or not self.client:
+            _LOGGER.error("Cannot move: not connected")
+            return
+
+        if self._stop_requested:
+            return
+        await self.request_status()
+        await asyncio.sleep(0.3)
+        start_cm = self.current_status.get("height_cm")
+        if self._stop_requested or not self.is_connected:
+            return
+        if start_cm is None:
+            _LOGGER.warning("Cannot move: desk height is unknown")
+            return
+
+        if target_cm == start_cm:
+            return
+        direction = "up" if target_cm > start_cm else "down"
+        if required_direction and direction != required_direction:
+            return
+
+        frame = bytes((0xD9, 0xFF, TARGET_COMMAND, target_cm))
+        cmd = frame + bytes((sum(frame) & CHECKSUM_MASK,))
+        sign = 1 if direction == "up" else -1
+        opposite = "down" if direction == "up" else "up"
+        client = self.client
+        progress_cm = start_cm
+        notification_count = self._notification_count
+        steps_without_progress = 0
+        stationary_reports = 0
+        has_started = False
+        finishing_at_target = False
+        self._target_seen.clear()
+        self._target = (target_cm, sign)
+        _LOGGER.info(
+            "Moving %s: %.0f cm -> %.0f cm",
+            direction,
+            start_cm,
+            target_cm,
+        )
+
+        try:
             for _step in range(MAX_MOVEMENT_STEPS):
-                if self._stop_requested:
-                    _LOGGER.info(
-                        "Stop requested at %.0f cm",
-                        self.current_status.get("height_cm", 0),
+                if self._stop_requested or not self.is_connected or self.client is not client:
+                    break
+                if self._collision_detected:
+                    _LOGGER.warning("Movement aborted: desk reported a collision")
+                    break
+                if self.current_status.get("direction") == opposite:
+                    _LOGGER.info("Desk reported movement in the opposite direction")
+                    break
+
+                current_cm = self.current_status.get("height_cm", progress_cm)
+                if self._target_seen.is_set() or sign * (current_cm - target_cm) >= 0:
+                    finishing_at_target = True
+                    break
+
+                if self._notification_count != notification_count:
+                    notification_count = self._notification_count
+                    if sign * (current_cm - progress_cm) > 0:
+                        has_started = True
+                        progress_cm = current_cm
+                        steps_without_progress = 0
+                        stationary_reports = 0
+                    else:
+                        stationary_reports += 1
+                if steps_without_progress >= MAX_NO_PROGRESS_STEPS or (
+                    has_started and stationary_reports >= MAX_STALL_REPORTS
+                ):
+                    _LOGGER.warning(
+                        "Movement aborted at %.0f cm (target: %.0f cm) after "
+                        "%d command intervals without height progress (%d with new reports)",
+                        current_cm,
+                        target_cm,
+                        steps_without_progress,
+                        stationary_reports,
                     )
                     break
 
-                current_cm = self.current_status.get("height_cm", last_cm)
-                current_direction = self.current_status.get(
-                    "direction",
-                    "idle",
-                )
-                is_moving = self.current_status.get("is_moving", False)
+                await client.write_gatt_char(RX_CHAR_UUID, cmd, response=False)
+                steps_without_progress += 1
+                try:
+                    async with asyncio.timeout(MOVEMENT_INTERVAL):
+                        await self._target_seen.wait()
+                except TimeoutError:
+                    pass
+        finally:
+            self._target = None
+            if self.is_connected and self.client is client:
+                try:
+                    if finishing_at_target:
+                        await self._finish_target_move(client)
+                    else:
+                        await client.write_gatt_char(RX_CHAR_UUID, STOP_COMMAND, response=False)
+                except BLE_EXCEPTIONS as error:
+                    _LOGGER.warning("Could not send final desk stop: %s", error)
 
-                if (
-                    direction == "up"
-                    and current_cm >= target_cm - TOLERANCE_CM
-                ):
-                    target_reached = True
-                    break
-                if (
-                    direction == "down"
-                    and current_cm <= target_cm + TOLERANCE_CM
-                ):
-                    target_reached = True
-                    break
+        final_cm = self.current_status.get("height_cm", progress_cm)
+        if final_cm == target_cm and self.current_status.get("direction") == "idle":
+            _LOGGER.info("Target reached at %.0f cm", final_cm)
+        elif not self._stop_requested:
+            _LOGGER.warning(
+                "Movement ended with last reported height %.0f cm (target: %.0f cm)",
+                final_cm,
+                target_cm,
+            )
 
-                has_progress = abs(current_cm - last_cm) >= 0.1
-                if has_progress or (
-                    is_moving and current_direction == direction
-                ):
-                    stalled_steps = 0
-                else:
-                    stalled_steps += 1
-                    if stalled_steps >= MAX_STALL_STEPS:
-                        _LOGGER.warning(
-                            "Movement aborted after %d stalled updates at "
-                            "%.0f cm (target: %.0f cm)",
-                            stalled_steps,
-                            current_cm,
-                            target_cm,
-                        )
-                        break
+    async def _finish_target_move(self, client: BleakClient) -> None:
+        """Send Stop on arrival and wait for the desk to report idle."""
+        self._panel_idle_event.clear()
+        for _ in range(STOP_FRAME_COUNT):
+            if not self.is_connected or self.client is not client:
+                return
+            await client.write_gatt_char(RX_CHAR_UUID, STOP_COMMAND, response=False)
+            if self.current_status.get("direction") == "idle":
+                return
+            await asyncio.sleep(MOVEMENT_INTERVAL)
 
-                await self.client.write_gatt_char(
-                    RX_CHAR_UUID,
-                    cmd,
-                    response=False,
-                )
-                await asyncio.sleep(MOVEMENT_INTERVAL)
-                last_cm = current_cm
-
-            # Always send a final STOP to leave firmware in a clean state.
-            if self.client and self.is_connected:
-                await self.client.write_gatt_char(
-                    RX_CHAR_UUID,
-                    STOP_COMMAND,
-                    response=False,
-                )
-                await asyncio.sleep(0.1)
-
-            final_cm = self.current_status.get("height_cm", last_cm)
-            if target_reached:
-                _LOGGER.info("Target reached at %.0f cm", final_cm)
-            else:
-                _LOGGER.warning(
-                    "Movement stopped at %.0f cm (target: %.0f cm)",
-                    final_cm,
-                    target_cm,
-                )
+        try:
+            async with asyncio.timeout(STOP_SETTLE_TIMEOUT):
+                await self._panel_idle_event.wait()
+        except TimeoutError:
+            pass
 
     async def stop(self) -> None:
         """Stop desk movement."""
@@ -684,9 +722,7 @@ def _register_services(hass: HomeAssistant) -> None:
     async def handle_move_to(call: ServiceCall) -> None:
         height = call.data["height"]
         for conn in _get_connections(hass):
-            current = conn.current_status.get("height_cm", 0)
-            direction = "up" if height > current else "down"
-            await conn.move_to_height(float(height), direction)
+            await conn.move_to_height(float(height))
 
     hass.services.async_register(
         DOMAIN, "control",
@@ -703,7 +739,7 @@ def _register_services(hass: HomeAssistant) -> None:
         schema=vol.Schema({
             vol.Required("height"): vol.All(
                 vol.Coerce(float),
-                vol.Range(min=55, max=135),
+                vol.Range(min=SERVICE_HEIGHT_MIN, max=SERVICE_HEIGHT_MAX),
             ),
         }, extra=vol.ALLOW_EXTRA),
     )

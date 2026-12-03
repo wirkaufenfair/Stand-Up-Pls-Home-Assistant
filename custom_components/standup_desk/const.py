@@ -7,12 +7,10 @@ SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 TX_CHAR_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"  # desk → phone (notify)
 RX_CHAR_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"  # phone → desk (write)
 
-# TiMotion TWD1 BLE commands
-# Source: github.com/2easy/go-Stand-Up-Pls
-# Reverse-engineered from the "Stand Up Pls" app.
-UP_COMMAND = bytes([0xD9, 0xFF, 0x01, 0x63, 0x3C])
-DOWN_COMMAND = bytes([0xD9, 0xFF, 0x02, 0x60, 0x3A])
-STOP_COMMAND = bytes([0x00, 0x00, 0x00, 0x00, 0x00])
+# TiMotion TWD1 protocol 1 (see the protocol reference in README.md).
+STOP_COMMAND = bytes([0xD9, 0xFF, 0x00, 0x00, 0x58])
+TARGET_COMMAND = 0x04
+CHECKSUM_MASK = 0x7F
 
 # Config keys
 CONF_SIT_HEIGHT = "sit_height"
@@ -25,13 +23,16 @@ DEFAULT_STAND_HEIGHT = 124
 # Height limits (cm)
 HEIGHT_MIN = 65
 HEIGHT_MAX = 130
+SERVICE_HEIGHT_MIN = 55
+SERVICE_HEIGHT_MAX = 135
 
 # Movement parameters
-TOLERANCE_CM = 3
-MOVEMENT_INTERVAL = 0.2  # seconds between BLE commands
-MAX_MOVEMENT_STEPS = 150  # 150 * 0.2s = 30s max
-MAX_STALL_STEPS = 5  # abort early if the desk stays idle / stuck too long
-STARTUP_GRACE_STEPS = 15  # 15 × 0.2 s = 3 s startup grace window
+MOVEMENT_INTERVAL = 0.1  # Resend the target like the phone app.
+MAX_MOVEMENT_STEPS = 300  # 30 s maximum movement window
+MAX_STALL_REPORTS = 10  # Fresh stationary reports before stopping a started move.
+MAX_NO_PROGRESS_STEPS = 30  # Allow up to 3 s for startup or missing reports.
+STOP_FRAME_COUNT = 6
+STOP_SETTLE_TIMEOUT = 2.0
 # Minimum cm the desk must advance per 15-step (3 s) progress window.
 HEIGHT_PROGRESS_MIN_CM = 2.0
 

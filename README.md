@@ -12,7 +12,7 @@ The BLE protocol was reverse-engineered from the "Stand Up Pls" iOS/Android app 
 - Automatic Bluetooth discovery of your desk
 - Real-time height and movement status sensors
 - One-button sit/stand/stop controls
-- Configurable sit and stand height presets
+- Configurable sit and stand height presets using the desk's native target-height command
 - Services for automations (`standup_desk.control`, `standup_desk.move_to`)
 - Device automations support
 
@@ -69,8 +69,8 @@ Each desk device creates the following entities:
 | Movement | Sensor | Movement state: `up`, `down`, or `idle` |
 | Sit height | Number | Configurable sit height preset (65-130 cm) |
 | Stand height | Number | Configurable stand height preset (65-130 cm) |
-| Sit | Button | Move desk down to sit height |
-| Stand | Button | Move desk up to stand height |
+| Sit | Button | Move to the configured sit height |
+| Stand | Button | Move to the configured stand height |
 | Stop | Button | Stop desk movement |
 
 ## Services
@@ -86,11 +86,20 @@ Move the desk up, down, or stop.
 
 ### `standup_desk.move_to`
 
-Move the desk to a specific height.
+Move the desk to any supported height, for example to add a third position in an automation.
+The controller uses the same Bluetooth command as the app's memory buttons. [TWD1 protocol reference](https://github.com/Coollision/ha-timotion-desk/blob/29b38aa545efae43fa93dd95dec32b4f2bed312c/docs/PROTOCOL.md)
 
 | Parameter | Required | Description |
 | --------- | -------- | ----------- |
 | `height` | Yes | Target height in cm (65-130) |
+
+In **Developer Tools > Actions**, select **Stand Up Pls Desk: Move to height** and enter the target in centimetres. The equivalent automation action is below.
+
+```yaml
+action: standup_desk.move_to
+data:
+  height: 95
+```
 
 ### Automation example
 

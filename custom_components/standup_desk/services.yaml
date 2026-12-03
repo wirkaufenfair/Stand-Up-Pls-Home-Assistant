@@ -24,7 +24,7 @@ control:
 
 move_to:
   name: Move to height
-  description: Move the desk to a specific height in cm.
+  description: Send a custom height in centimetres directly to the desk controller.
   fields:
     height:
       name: Height

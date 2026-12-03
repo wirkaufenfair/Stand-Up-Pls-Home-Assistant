@@ -9,6 +9,7 @@ import types
 import unittest
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -180,7 +181,7 @@ class OppositeDirectionClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Record command and inject opposite movement status on UP."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command == standup_desk.UP_COMMAND:
+        if command[2] == standup_desk.TARGET_COMMAND:
             self.conn._notification_count += 1
             self.conn._moving_notification_count += 1
             self.conn.current_status = {
@@ -203,7 +204,7 @@ class PanelStopClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Record command and nudge height slightly while keeping desk idle."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command == standup_desk.UP_COMMAND:
+        if command[2] == standup_desk.TARGET_COMMAND:
             self._up_count += 1
             self.conn._notification_count += 1
             self.conn._idle_notification_count += 1
@@ -228,7 +229,7 @@ class FrozenHeightMovingClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Record command and inject a moving-but-frozen status on UP."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command == standup_desk.UP_COMMAND:
+        if command[2] == standup_desk.TARGET_COMMAND:
             # Desk appears to be moving in target direction but height never
             # actually advances — this keeps resetting the stall counter.
             self.conn._notification_count += 1
@@ -257,7 +258,7 @@ class TugOfWarClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Inject a moving-then-idle notification pair per UP command."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command == standup_desk.UP_COMMAND:
+        if command[2] == standup_desk.TARGET_COMMAND:
             self._up_count += 1
             height = 80.0 + self._up_count * 0.1
             # Desk starts in response to the BLE UP command.
@@ -306,7 +307,7 @@ class TugOfWarNoIdleClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Inject a moving-but-barely-advancing status on each UP."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command == standup_desk.UP_COMMAND:
+        if command[2] == standup_desk.TARGET_COMMAND:
             self._up_count += 1
             # Desk starts briefly, advances 0.1 cm, then physical STOP
             # silences the motor — no is_moving=False notification follows.
@@ -344,7 +345,7 @@ class PresetButtonInterruptClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Record command; simulate panel preset after 3 normal UP steps."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command == standup_desk.UP_COMMAND:
+        if command[2] == standup_desk.TARGET_COMMAND:
             self._up_count += 1
             if self._up_count <= 3:
                 # Normal desk movement upward.
@@ -392,7 +393,7 @@ class PanelButtonStopClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Record command; simulate clean stop after 3 normal UP steps."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command == standup_desk.UP_COMMAND:
+        if command[2] == standup_desk.TARGET_COMMAND:
             self._up_count += 1
             if self._up_count <= 3:
                 # Normal desk movement upward.
@@ -427,7 +428,7 @@ class TransientIdlePulseClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Inject one idle packet and resume moving well after 500 ms."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command != standup_desk.UP_COMMAND:
+        if command[2] != standup_desk.TARGET_COMMAND:
             return
 
         self._up_count += 1
@@ -487,7 +488,7 @@ class SingleConfirmedIdleEpisodeThenResumeClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Emit one two-idle episode, then resume normal up movement."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command != standup_desk.UP_COMMAND:
+        if command[2] != standup_desk.TARGET_COMMAND:
             return
 
         self._up_count += 1
@@ -575,7 +576,7 @@ class ConfirmedIdleStretchThenResumeClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Emit one long idle stretch with repeated idle notifications."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command != standup_desk.UP_COMMAND:
+        if command[2] != standup_desk.TARGET_COMMAND:
             return
 
         self._up_count += 1
@@ -664,7 +665,7 @@ class OneIdleEpisodeLongPauseThenResumeClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Emit one confirmed idle episode, then resume after quiet pause."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command != standup_desk.UP_COMMAND:
+        if command[2] != standup_desk.TARGET_COMMAND:
             return
 
         self._up_count += 1
@@ -746,7 +747,7 @@ class SlowUpStartupThenRecoverClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Start background UP notifications on the first UP command."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command != standup_desk.UP_COMMAND or self._movement_started:
+        if command[2] != standup_desk.TARGET_COMMAND or self._movement_started:
             return
 
         self._movement_started = True
@@ -799,7 +800,7 @@ class SustainedSlowContinuousUpClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Start sustained slow UP notifications on the first UP command."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command != standup_desk.UP_COMMAND or self._movement_started:
+        if command[2] != standup_desk.TARGET_COMMAND or self._movement_started:
             return
 
         self._movement_started = True
@@ -849,7 +850,7 @@ class IdleThenPresetTransitionClient(FakeClient):
     async def write_gatt_char(self, _uuid, command, response=False):
         """Record command; schedule delayed preset motion after idle."""
         await super().write_gatt_char(_uuid, command, response=response)
-        if command == standup_desk.UP_COMMAND:
+        if command[2] == standup_desk.TARGET_COMMAND:
             self._up_count += 1
             if self._up_count <= 3:
                 self.conn._notification_count += 1
@@ -904,7 +905,7 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_move_aborts_early_when_height_never_changes(self):
-        """Ensure silent desk aborts via plain stall budget (v1.0.2)."""
+        """A silent link aborts when its reporting grace expires."""
         setattr(standup_desk, "MOVEMENT_INTERVAL", 0)
         setattr(standup_desk, "MAX_MOVEMENT_STEPS", 50)
 
@@ -923,11 +924,11 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
         move_commands = [
             cmd
             for cmd in fake_client.commands
-            if cmd == standup_desk.UP_COMMAND
+            if cmd[2] == standup_desk.TARGET_COMMAND
         ]
         self.assertLessEqual(
             len(move_commands),
-            standup_desk.MAX_STALL_STEPS,
+            standup_desk.MAX_NO_PROGRESS_STEPS,
             (
                 "Movement should stop quickly when the desk never sends "
                 "any BLE notifications."
@@ -935,7 +936,7 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_move_aborts_when_opposite_direction_is_reported(self):
-        """Opposite direction stalls quickly when no forward progress."""
+        """Stop target writes when the desk reports reverse movement."""
         setattr(standup_desk, "MOVEMENT_INTERVAL", 0)
         setattr(standup_desk, "MAX_MOVEMENT_STEPS", 20)
 
@@ -954,16 +955,10 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
         move_commands = [
             cmd
             for cmd in fake_client.commands
-            if cmd == standup_desk.UP_COMMAND
+            if cmd[2] == standup_desk.TARGET_COMMAND
         ]
-        self.assertLessEqual(
-            len(move_commands),
-            standup_desk.MAX_STALL_STEPS + 1,
-            (
-                "Without explicit opposite-direction handling, this path "
-                "still stops quickly via stall detection."
-            ),
-        )
+        self.assertEqual(len(move_commands), 1)
+        self.assertEqual(fake_client.commands[-1], standup_desk.STOP_COMMAND)
 
     async def test_move_aborts_when_panel_stop_causes_idle_with_tiny_drift(
         self,
@@ -991,11 +986,11 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
         move_commands = [
             cmd
             for cmd in fake_client.commands
-            if cmd == standup_desk.UP_COMMAND
+            if cmd[2] == standup_desk.TARGET_COMMAND
         ]
         self.assertGreater(
             len(move_commands),
-            standup_desk.MAX_STALL_STEPS + 1,
+            standup_desk.MAX_STALL_REPORTS + 1,
             (
                 "With panel handling disabled, this scenario should no "
                 "longer abort via idle/panel detection."
@@ -1010,15 +1005,7 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_move_aborts_when_height_frozen_despite_moving_notifications(
         self,
     ):
-        """Frozen moving notifications run until movement step ceiling.
-
-        Simulates the tug-of-war: physical panel stop followed by HA
-        re-commanding the desk.  The desk briefly restarts each time
-        (is_moving=True notification, _notification_count increments) but the
-        height stays frozen, so the stall counter is perpetually reset by
-        v1.0.5 logic.  The height-progress guard introduced in v1.0.6 must
-        abort the loop within ~15 steps.
-        """
+        """Repeated moving status with a frozen height counts as no progress."""
         setattr(standup_desk, "MOVEMENT_INTERVAL", 0)
         setattr(standup_desk, "MAX_MOVEMENT_STEPS", 50)
 
@@ -1037,15 +1024,12 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
         move_commands = [
             cmd
             for cmd in fake_client.commands
-            if cmd == standup_desk.UP_COMMAND
+            if cmd[2] == standup_desk.TARGET_COMMAND
         ]
         self.assertEqual(
             len(move_commands),
-            standup_desk.MAX_MOVEMENT_STEPS,
-            (
-                "v1.0.2 logic has no progress-window guard, so "
-                "moving-status packets keep the loop alive until max steps."
-            ),
+            standup_desk.MAX_NO_PROGRESS_STEPS,
+            "Repeated motion reports at a fixed height must end the move.",
         )
 
     async def test_move_aborts_when_physical_stop_causes_idle_notifications(
@@ -1081,7 +1065,7 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
         move_commands = [
             cmd
             for cmd in fake_client.commands
-            if cmd == standup_desk.UP_COMMAND
+            if cmd[2] == standup_desk.TARGET_COMMAND
         ]
         self.assertGreater(
             len(move_commands),
@@ -1133,7 +1117,7 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
         move_commands = [
             cmd
             for cmd in fake_client.commands
-            if cmd == standup_desk.UP_COMMAND
+            if cmd[2] == standup_desk.TARGET_COMMAND
         ]
         self.assertEqual(
             len(move_commands),
@@ -1144,16 +1128,8 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-    async def test_panel_preset_interrupt_sends_no_stop(self):
-        """With panel handling disabled, loop ends with regular final STOP.
-
-        Regression: pressing a physical preset button (e.g. '1') while HA
-        moves up causes the desk to start a panel-controlled DOWN move.
-        HA must abort quickly (opposite-direction guard) and must NOT issue
-        a final BLE STOP, because that STOP would cancel the panel's preset
-        move mid-way and leave the TiMotion firmware confused with a locked
-        panel.
-        """
+    async def test_panel_preset_interrupt_stops_target_writes(self):
+        """Abort on a reverse move and keep the regular final Stop behavior."""
         setattr(standup_desk, "MOVEMENT_INTERVAL", 0)
         setattr(standup_desk, "MAX_MOVEMENT_STEPS", 20)
 
@@ -1186,16 +1162,9 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
         move_commands = [
             cmd
             for cmd in fake_client.commands
-            if cmd == standup_desk.UP_COMMAND
+            if cmd[2] == standup_desk.TARGET_COMMAND
         ]
-        self.assertGreater(
-            len(move_commands),
-            6,
-            (
-                "Without panel handoff logic, opposite direction no longer "
-                "early-aborts."
-            ),
-        )
+        self.assertEqual(len(move_commands), 4)
         self.assertEqual(
             fake_client.disconnect_calls,
             0,
@@ -1242,7 +1211,7 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
         first_up_idx = next(
             i
             for i, cmd in enumerate(fake_client.commands)
-            if cmd == standup_desk.UP_COMMAND
+            if cmd[2] == standup_desk.TARGET_COMMAND
         )
         stop_commands_after_movement = [
             cmd
@@ -1276,7 +1245,7 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
         move_commands = [
             cmd
             for cmd in fake_client.commands
-            if cmd == standup_desk.UP_COMMAND
+            if cmd[2] == standup_desk.TARGET_COMMAND
         ]
         self.assertGreater(
             len(move_commands),
@@ -1314,7 +1283,7 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
         first_up_idx = next(
             i
             for i, cmd in enumerate(fake_client.commands)
-            if cmd == standup_desk.UP_COMMAND
+            if cmd[2] == standup_desk.TARGET_COMMAND
         )
         stop_commands_after_movement = [
             cmd
@@ -1535,6 +1504,111 @@ class MovementRecoveryTests(unittest.IsolatedAsyncioTestCase):
             "Sustained slow upward motion must not trigger panel-interrupt "
             "BLE release.",
         )
+
+
+class NativeTargetTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        patcher = patch.object(standup_desk, "MOVEMENT_INTERVAL", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_preset_buttons_move_to_configured_heights_from_either_side(self):
+        button_platform = types.ModuleType("homeassistant.components.button")
+        button_platform.ButtonEntity = object
+        entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
+        entity_platform.AddEntitiesCallback = object
+
+        with (
+            patch.dict(sys.modules, {
+                button_platform.__name__: button_platform,
+                entity_platform.__name__: entity_platform,
+            }),
+            patch.object(device_registry, "DeviceInfo", dict, create=True),
+        ):
+            button = importlib.import_module("custom_components.standup_desk.button")
+            for start, target, preset, moving, command in (
+                (69, 70, "sit", 0x42, "D9 FF 04 46 22"),
+                (114, 113, "stand", 0x41, "D9 FF 04 71 4D"),
+            ):
+                with self.subTest(preset=preset):
+                    conn, client = self.connected_desk(start, [(target, moving)])
+                    setattr(conn, f"{preset}_height", target)
+                    entity = button.StandUpDeskButton(
+                        conn, types.SimpleNamespace(entry_id="desk"),
+                        "AA:BB", "Test desk", preset, preset, "mdi:desk",
+                    )
+                    with patch.object(standup_desk.asyncio, "sleep"):
+                        await entity.async_press()
+
+                    stop = bytes.fromhex("D9 FF 00 00 58")
+                    self.assertEqual(client.commands, [stop, bytes.fromhex(command), stop])
+                    self.assertEqual(conn.current_status["height_cm"], target)
+                    self.assertEqual(conn.current_status["direction"], "idle")
+
+    async def test_move_to_action_sends_custom_height(self):
+        conn, client = self.connected_desk(80, [(95, 0x42)])
+        handlers = {}
+
+        def register(domain, service, handler, **kwargs):
+            handlers[domain, service] = handler
+
+        hass = types.SimpleNamespace(
+            data={standup_desk.DOMAIN: {"entry": conn}},
+            services=types.SimpleNamespace(async_register=register),
+        )
+        standup_desk._register_services(hass)
+        with patch.object(standup_desk.asyncio, "sleep"):
+            await handlers[standup_desk.DOMAIN, "move_to"](
+                types.SimpleNamespace(data={"height": 95})
+            )
+
+        stop = bytes.fromhex("D9 FF 00 00 58")
+        move = bytes.fromhex("D9 FF 04 5F 3B")
+        self.assertEqual(client.commands, [stop, move, stop])
+        self.assertEqual(conn.current_status["height_cm"], 95)
+
+    async def test_short_gap_in_height_reports_does_not_stop_the_move(self):
+        reports = [
+            *((height, 0x42) for height in range(76, 85)),
+            *([None] * 16),
+            (84, 0x42), (89, 0x42), (90, 0x40),
+        ]
+        conn, client = self.connected_desk(75, reports)
+        with patch.object(standup_desk.asyncio, "sleep"):
+            await conn.move_to_height(90)
+        self.assertEqual(len(client.commands), len(reports) + 2)
+        self.assertEqual(conn.current_status["height_cm"], 90)
+
+    async def test_collision_ends_the_move_immediately(self):
+        conn, client = self.connected_desk(80, [(81, 0x42), (82, 0x52), (83, 0x42)])
+        with patch.object(standup_desk.asyncio, "sleep"):
+            await conn.move_to_height(90)
+        self.assertEqual(len(client.commands), 4)
+        self.assertEqual(client.commands[-1], standup_desk.STOP_COMMAND)
+        self.assertEqual(conn.current_status["height_cm"], 82)
+
+    def connected_desk(self, start, reports):
+        conn = StandUpDeskConnection("AA:BB", cast(Any, FakeHass()))
+        conn.is_connected = True
+        pending = iter(reports)
+
+        def publish(height, direction):
+            frame = bytes((0x99, direction, 0x01, height))
+            conn._notification_handler(None, bytearray((*frame, sum(frame) & 0x7F)))
+
+        class TargetClient(FakeClient):
+            async def write_gatt_char(self, uuid, command, response=False):
+                await super().write_gatt_char(uuid, command, response=response)
+                if command[2] == standup_desk.TARGET_COMMAND:
+                    if report := next(pending, None):
+                        publish(*report)
+                elif conn.current_status["is_moving"]:
+                    publish(conn.current_status["height_cm"], 0x40)
+
+        client = TargetClient()
+        conn.client = cast(Any, client)
+        publish(start, 0x40)
+        return conn, client
 
 
 if __name__ == "__main__":

@@ -94,9 +94,9 @@ class StandUpDeskButton(ButtonEntity):  # pylint: disable=abstract-method
             await self._connection.stop()
         elif self._action == "stand":
             await self._connection.move_to_height(
-                float(self._connection.stand_height), "up"
+                float(self._connection.stand_height)
             )
         elif self._action == "sit":
             await self._connection.move_to_height(
-                float(self._connection.sit_height), "down"
+                float(self._connection.sit_height)
             )
